@@ -261,28 +261,38 @@ local function set_lsp_autocmd()
             vim.lsp.inlay_hint.enable(not vim.lsp.inlay_hint.is_enabled({ bufnr = 0 }), { bufnr = 0 })
         end
     end, {})
-    -- nvim 0.12 自带 `:lsp stop` / `:lsp restart`，但它们只动 client，不碰共享 daemon。
-    -- 这里补一个彻底重启：停 client →（仅重启 gopls 时）杀共享 daemon
-    -- （gopls 的 -remote=auto serve 进程）→ 在当前 buffer 上重新起一个 client。
-    --   :LspRestart            重启当前 buffer 上的 client
+    -- nvim 0.12 自带 `:lsp stop` / `:lsp restart`，但它们只动 client，不碰
+    -- gopls 的共享 daemon（-remote=auto 的 serve 进程）。这里补一个彻底重启：
+    --   1. 停掉当前 server 的所有 client（含其它 buffer、其它 root）
+    --   2. 干掉共享 daemon，让下次启动拿到干净的 gopls
+    --   3. 在当前 buffer 上重放 FileType，由 nvim 自己的 lsp.enable 回调
+    --      重新起 client（root_dir 解析、事件挂载都走原生逻辑，不用再造一遍）
+    -- 其它 buffer 的 client 不在这里恢复，切回去时 FileType 不会再触发，
+    -- 所以补一个 BufEnter 钩子按需挂载。
+    --   :LspRestart            重启当前 buffer 所用 server
     --   :LspRestart gopls      按名字（支持子串）重启所有同名 client
-    --   :LspRestart 3          同名多 client 时按 id 指定
+    --   :LspRestart 3          按 id 指定
     local function lsp_alive(pid)
         return vim.fn.system({ "ps", "-p", tostring(pid), "-o", "pid=" }):find("%d") ~= nil
     end
 
-    -- 只有重启 gopls 本身时才需要动共享 daemon；重启 lua_ls 等其它
-    -- server 时顺手动 gopls daemon 纯属误伤。
-    local function lsp_kill_daemons(names)
+    -- 只有重启 gopls 时才需要动共享 daemon；重启 lua_ls 等其它 server 时
+    -- 顺手动 gopls daemon 纯属误伤。
+    local function lsp_kill_daemons(names, targets)
         if not vim.tbl_contains(names, "gopls") then
             return 0
         end
-        -- 当前 session 里如果还有别的 gopls client（其它 buffer 或另一个
-        -- root 的 go 项目）连着同一个 daemon，杀 daemon 会把它们一起带崩：
-        -- 同样 exit code 2 + WARN，而且它们的 LSP 直接失效。此时只重启
-        -- client、留下 daemon，行为等价于 nvim 自带的 client 重启。
-        if #vim.lsp.get_clients({ name = "gopls" }) > 0 then
-            return 0
+        -- client.stop() 只是发起关闭，client 真正从 get_clients() 消失有延迟
+        -- （-remote=auto 的代理进程还要退回 daemon）。本次要停的 targets 必须
+        -- 排除，否则刚停完的 client 会一直挡着自己，daemon 永远杀不掉。
+        local stopping = {}
+        for _, client in ipairs(targets or {}) do
+            stopping[client.id] = true
+        end
+        for _, client in ipairs(vim.lsp.get_clients({ name = "gopls" })) do
+            if not stopping[client.id] then
+                return 0
+            end
         end
         local daemons = {}
         -- 只杀本进程 XDG_RUNTIME_DIR 下的共享 daemon（同一用户的 nvim session 共用那个 socket）
@@ -322,7 +332,7 @@ local function set_lsp_autocmd()
         return #daemons
     end
 
-    -- 解析参数：无参 = 当前 buffer 的 client；有参 = 名字（子串兜底）或 client id
+    -- 解析参数：无参 = 当前 buffer 的 client 名字；有参 = 名字（子串兜底）或 client id
     local function lsp_collect_targets(fargs)
         local seen, targets, names = {}, {}, {}
         local function add(client)
@@ -335,8 +345,17 @@ local function set_lsp_autocmd()
             end
         end
         if #fargs == 0 then
+            -- 无参：以当前 buffer 上的 client 名字为准，但停掉这些 server 的
+            -- 全部 client（包括其它 buffer / 其它 root 的），这样才能真正
+            -- 换掉共享 daemon。
             for _, client in ipairs(vim.lsp.get_clients({ bufnr = 0 })) do
                 add(client)
+            end
+            local wanted = vim.deepcopy(names)
+            for _, client in ipairs(vim.lsp.get_clients()) do
+                if vim.tbl_contains(wanted, client.name) then
+                    add(client)
+                end
             end
             return targets, names, {}
         end
@@ -391,10 +410,9 @@ local function set_lsp_autocmd()
             -- "client quit ... check log for errors" 的 WARN 并往 lsp.log 写
             -- ERROR。直接 terminate（SIGTERM，signal 15）既不会弹 WARN，
             -- 也不会把 stderr 写进 lsp.log；daemon 反正接下来要被换掉。
-            local force = client.name == "gopls"
-            pcall(client.stop, client, force and true or nil)
+            pcall(client.stop, client, client.name == "gopls" and true or nil)
         end
-        vim.wait(2000, function()
+        vim.wait(3000, function()
             for _, client in ipairs(targets) do
                 if vim.lsp.get_client_by_id(client.id) then
                     return false
@@ -403,60 +421,55 @@ local function set_lsp_autocmd()
             return true
         end, 25)
 
-        local killed = lsp_kill_daemons(names)
+        local killed = lsp_kill_daemons(names, targets)
+        m.lsp_needs_reattach = true
 
-        local started, started_names, skipped = {}, {}, {}
-        local filetype = api.nvim_get_option_value("filetype", { buf = bufnr })
-        for _, name in ipairs(names) do
-            local config = vim.lsp.config[name]
-            local applies = config and (not config.filetypes or vim.tbl_contains(config.filetypes, filetype))
-            if config and applies and vim.lsp.is_enabled(name) then
-                config = vim.deepcopy(config)
-                local ok_start, id = pcall(vim.lsp.start, config, {
-                    bufnr = bufnr,
-                    reuse_client = config.reuse_client,
-                    _root_markers = config.root_markers,
-                })
-                id = ok_start and id or nil
-                if id then
-                    started[#started + 1] = string.format("%s(%d)", name, id)
-                    started_names[#started_names + 1] = name
-                end
-            elseif config then
-                skipped[#skipped + 1] = name
-            end
+        -- 重放 FileType，让 nvim 自己的 lsp.enable 回调给当前 buffer 重新起
+        -- client。之后把 filetype 还原，避免改动 buffer 状态。
+        local ft = api.nvim_get_option_value("filetype", { buf = bufnr })
+        if ft ~= "" then
+            api.nvim_set_option_value("filetype", "", { buf = bufnr })
+            api.nvim_set_option_value("filetype", ft, { buf = bufnr })
         end
 
-        local msg = string.format(
-            "LspRestart: stopped %d client(s), killed %d daemon(s), started %s",
-            #targets,
-            killed,
-            #started > 0 and table.concat(started, ", ") or "none"
-        )
-        if #started_names > 0 then
-            -- client 起进程后要等 initialize 完成才会 fold 到 buffer 上
+        local started = {}
+        for _, name in ipairs(names) do
+            local config = vim.lsp.config[name]
+            local applies = config and (not config.filetypes or vim.tbl_contains(config.filetypes, ft))
+            if not (config and applies and vim.lsp.is_enabled(name)) then
+                started[#started + 1] = name .. "(skipped)"
+            end
+        end
+        -- 等 client 真的 fold 到当前 buffer 上
+        if #names > #started then
             local attached = vim.wait(5000, function()
-                for _, name in ipairs(started_names) do
-                    if #vim.lsp.get_clients({ bufnr = bufnr, name = name }) == 0 then
+                for _, name in ipairs(names) do
+                    if vim.lsp.config[name] and #vim.lsp.get_clients({ bufnr = bufnr, name = name }) == 0 then
                         return false
                     end
                 end
                 return true
             end, 50)
             if not attached then
-                msg = msg .. " (not attached yet; check :lsp log)"
+                started[#started + 1] = "(not attached yet; check :lsp log)"
             end
+        end
+
+        local msg = string.format(
+            "LspRestart: stopped %d client(s), killed %d daemon(s), restarted in current buffer",
+            #targets,
+            killed
+        )
+        if #started > 0 then
+            msg = msg .. " (" .. table.concat(started, ", ") .. ")"
         end
         if #unmatched > 0 then
             msg = msg .. " (no client named: " .. table.concat(unmatched, " ") .. ")"
         end
-        if #skipped > 0 then
-            msg = msg .. " (not applicable to current buffer: " .. table.concat(skipped, ", ") .. ")"
-        end
         vim.notify(msg, vim.log.levels.INFO)
     end, {
         nargs = "*",
-        desc = "Stop LSP clients, kill shared daemons, restart a client in the current buffer",
+        desc = "Stop all clients of the server, kill the gopls daemon, restart the client in the current buffer",
         complete = function(arglead)
             local items, seen = {}, {}
             for _, client in ipairs(vim.lsp.get_clients()) do
@@ -470,6 +483,45 @@ local function set_lsp_autocmd()
             return vim.tbl_filter(function(item)
                 return item:sub(1, #arglead) == arglead
             end, items)
+        end,
+    })
+
+    -- LspRestart 停掉了其它 buffer 的 client，而 FileType 不会重复触发，
+    -- 所以切回那些 buffer 时按需补挂。只在 LspRestart 用过之后才生效。
+    api.nvim_create_autocmd("BufEnter", {
+        group = custom_lsp_autocmd,
+        callback = function(ev)
+            if not m.lsp_needs_reattach then
+                return
+            end
+            local buf = ev.buf
+            if api.nvim_buf_get_name(buf) == "" then
+                return
+            end
+            local ft = api.nvim_get_option_value("filetype", { buf = buf })
+            if ft == "" then
+                return
+            end
+            -- 用 _enabled_configs 而不是 pairs(vim.lsp.config)：后者只会看到
+            -- 已经解析过的配置，而且遍历时会去加载所有 lsp/*.lua。
+            for name in pairs(vim.lsp._enabled_configs) do
+                if vim.lsp.is_enabled(name) and #vim.lsp.get_clients({ bufnr = buf, name = name }) == 0 then
+                    local config = vim.lsp.config[name]
+                    if config and (not config.filetypes or vim.tbl_contains(config.filetypes, ft)) then
+                        vim.schedule(function()
+                            if vim.api.nvim_buf_is_valid(buf)
+                                and vim.api.nvim_buf_is_loaded(buf)
+                                and #vim.lsp.get_clients({ bufnr = buf, name = name }) == 0
+                            then
+                                pcall(vim.lsp.start, vim.deepcopy(config), {
+                                    bufnr = buf,
+                                    _root_markers = config.root_markers,
+                                })
+                            end
+                        end)
+                    end
+                end
+            end
         end,
     })
 end
