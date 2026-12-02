@@ -271,7 +271,10 @@ local function set_lsp_autocmd()
     -- 所以补一个 BufEnter 钩子按需挂载。
     --   :LspRestart            重启当前 buffer 所用 server
     --   :LspRestart gopls      按名字（支持子串）重启所有同名 client
-    --   :LspRestart 3          按 id 指定
+    --   :LspRestart 3          按 id 指定；gopls 共享 daemon，会连带本
+    --                          session 里所有 gopls client 一起重启
+    -- gopls 的 daemon 即使没有 client 也会残留，`:LspRestart gopls` 或在 go
+    -- buffer 里直接 `:LspRestart` 都能把它清掉。
     local function lsp_alive(pid)
         return vim.fn.system({ "ps", "-p", tostring(pid), "-o", "pid=" }):find("%d") ~= nil
     end
@@ -284,15 +287,40 @@ local function set_lsp_autocmd()
         end
         -- client.stop() 只是发起关闭，client 真正从 get_clients() 消失有延迟
         -- （-remote=auto 的代理进程还要退回 daemon）。本次要停的 targets 必须
-        -- 排除，否则刚停完的 client 会一直挡着自己，daemon 永远杀不掉。
+        -- 排除，否则刚停完的 client 会一直挡着自己，daemon 永远杀不掉。已经
+        -- 进入 stop 流程、尚未从 get_clients() 消失的 client 也不该挡路。
         local stopping = {}
         for _, client in ipairs(targets or {}) do
             stopping[client.id] = true
         end
         for _, client in ipairs(vim.lsp.get_clients({ name = "gopls" })) do
-            if not stopping[client.id] then
+            if not stopping[client.id] and not client:is_stopped() then
                 return 0
             end
+        end
+        -- 兜底：如果本 nvim 拉起的 -remote=auto 代理在等待窗口内还没退干净，
+        -- daemon 一死它们就会以 exit code 2 退出并弹 WARN。再补一次 SIGTERM
+        -- （signal 15 不会弹 WARN），保证 daemon 没有残留的“复活者”。
+        local ppid = vim.fn.getpid()
+        local function proxy_pids()
+            local pids = {}
+            for _, line in ipairs(vim.fn.systemlist("ps -eo pid,ppid,args")) do
+                local pid, pp, args = line:match("^%s*(%d+)%s+(%d+)%s+(.*)$")
+                if pid and tonumber(pp) == ppid and args
+                    and args:find("gopls", 1, true) and args:find("-remote=auto", 1, true) then
+                    pids[#pids + 1] = tonumber(pid)
+                end
+            end
+            return pids
+        end
+        local proxies = proxy_pids()
+        for _, pid in ipairs(proxies) do
+            pcall(vim.uv.kill, pid, "sigterm")
+        end
+        if #proxies > 0 then
+            vim.wait(1000, function()
+                return #proxy_pids() == 0
+            end, 25)
         end
         local daemons = {}
         -- 只杀本进程 XDG_RUNTIME_DIR 下的共享 daemon（同一用户的 nvim session 共用那个 socket）
@@ -306,11 +334,14 @@ local function set_lsp_autocmd()
                 end
             end
         end
+        -- 强势杀死：直接 SIGKILL，不再先 SIGTERM 等它“体面”退出。gopls
+        -- daemon 忙起来可能卡在关闭流程里，SIGTERM 会被拖住甚至忽略；daemon
+        -- 是独立进程，不像 -remote=auto 代理那样会在 nvim 里留下退出记录，
+        -- 所以直接 SIGKILL 不会弹 WARN。
         for _, d in ipairs(daemons) do
-            pcall(vim.uv.kill, d.pid, "sigterm")
+            pcall(vim.uv.kill, d.pid, "sigkill")
         end
-        -- 等 daemon 真的退出，否则新 client 可能连上还在关闭的 socket
-        vim.wait(2000, function()
+        vim.wait(1000, function()
             for _, d in ipairs(daemons) do
                 if lsp_alive(d.pid) then
                     return false
@@ -319,14 +350,10 @@ local function set_lsp_autocmd()
             return true
         end, 25)
         for _, d in ipairs(daemons) do
-            if lsp_alive(d.pid) then
-                pcall(vim.uv.kill, d.pid, "sigkill")
-                vim.wait(500, function()
-                    return not lsp_alive(d.pid)
-                end, 25)
-            end
-            if d.socket and not lsp_alive(d.pid) then
-                vim.uv.fs_unlink(d.socket)
+            -- 即便 pid 还挂着（例如僵尸进程/D 状态），也要把 socket 路径摘掉，
+            -- 否则新 client 连不上/旧 daemon 继续挡路，表现为“杀不掉 gopls”。
+            if d.socket then
+                pcall(vim.uv.fs_unlink, d.socket)
             end
         end
         return #daemons
@@ -394,10 +421,55 @@ local function set_lsp_autocmd()
 
     api.nvim_create_user_command("LspRestart", function(opts)
         local bufnr = api.nvim_get_current_buf()
+        local ft = api.nvim_get_option_value("filetype", { buf = bufnr })
         local targets, names, unmatched = lsp_collect_targets(opts.fargs)
+
+        -- gopls 用共享 daemon，没法只重启其中一个 client：只要这次涉及 gopls，
+        -- 就把本 session 里的 gopls client 全部算进 targets。否则按 id 重启时，
+        -- 没停掉的 client 会让 daemon 检查跳过杀进程（表现为“杀不掉”），或者
+        -- 在 daemon 消失后以 exit code 2 退出并弹 WARN。
+        if vim.tbl_contains(names, "gopls") then
+            local stopping = {}
+            for _, client in ipairs(targets) do
+                stopping[client.id] = true
+            end
+            for _, client in ipairs(vim.lsp.get_clients({ name = "gopls" })) do
+                if not stopping[client.id] and not client:is_stopped() then
+                    targets[#targets + 1] = client
+                    stopping[client.id] = true
+                end
+            end
+        end
+
+        -- 没有 client 也要能清理残留 daemon：`:LspRestart gopls`，或在 go buffer
+        -- 里 client 已经挂了的时候，直接杀 daemon，而不是只提示“没有 client”。
+        local wants_gopls = vim.tbl_contains(names, "gopls")
+            or (#targets == 0 and #opts.fargs == 0 and ft == "go" and vim.lsp.is_enabled("gopls"))
+            or (function()
+                for _, arg in ipairs(opts.fargs) do
+                    if arg:lower() == "gopls" then
+                        return true
+                    end
+                end
+                return false
+            end)()
         if #targets == 0 then
+            if wants_gopls then
+                local killed = lsp_kill_daemons({ "gopls" })
+                m.lsp_needs_reattach = true
+                local msg = string.format("LspRestart: no gopls client attached, killed %d daemon(s)", killed)
+                -- go buffer 里没有 client 通常意味着启动失败了，重放一次 FileType
+                -- 让 lsp.enable 重新解析 root 并起 client。
+                if ft == "go" and vim.lsp.is_enabled("gopls") then
+                    api.nvim_set_option_value("filetype", "", { buf = bufnr })
+                    api.nvim_set_option_value("filetype", ft, { buf = bufnr })
+                    msg = msg .. ", restarted go attach"
+                end
+                vim.notify(msg, vim.log.levels.INFO)
+                return
+            end
             if #unmatched > 0 then
-                vim.notify("LspRestart: no running client matches '" .. table.concat(unmatched, " ") .. "'", vim.log.levels.WARN)
+                vim.notify("LspRestart: no running client matches '" .. table.concat(unmatched, " ") .. "'", vim.log.levels.INFO)
             else
                 vim.notify("LspRestart: no client attached to current buffer", vim.log.levels.INFO)
             end
@@ -469,7 +541,7 @@ local function set_lsp_autocmd()
         vim.notify(msg, vim.log.levels.INFO)
     end, {
         nargs = "*",
-        desc = "Stop all clients of the server, kill the gopls daemon, restart the client in the current buffer",
+        desc = "Stop all clients of the server, reclaim the gopls daemon, restart the client in the current buffer",
         complete = function(arglead)
             local items, seen = {}, {}
             for _, client in ipairs(vim.lsp.get_clients()) do
