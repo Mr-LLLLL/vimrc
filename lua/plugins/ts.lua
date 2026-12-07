@@ -74,6 +74,26 @@ return {
             -- vim.g.no_ruby_maps = true
             -- vim.g.no_rust_maps = true
             -- vim.g.no_go_maps = true
+
+            -- 注意：no_plugin_maps 是全局开关，runtime 自带的 matchit 也有
+            -- `if !exists("g:no_plugin_maps")` 守卫（MatchEnable 里那一块），
+            -- 于是 % / g% / a% / [% / ]% 一起被跳过，% 只剩 Vim 内置的
+            -- ()[]{} 匹配：光标不在括号上就没反应，lua 的 if/end、html 标签
+            -- 等也匹配不了。
+            -- 启动完成后临时撤掉这个变量再调 MatchEnable：它只补 matchit
+            -- 自己那几个键，不碰其它 ftplugin 的映射，随后再把变量还原，
+            -- 之后打开的 buffer 依然不会加载内置 ftplugin 映射。
+            vim.api.nvim_create_autocmd("VimEnter", {
+                once = true,
+                callback = function()
+                    if vim.fn.exists("*MatchEnable") == 1 then
+                        local saved = vim.g.no_plugin_maps
+                        vim.g.no_plugin_maps = nil
+                        pcall(vim.fn.MatchEnable)
+                        vim.g.no_plugin_maps = saved
+                    end
+                end,
+            })
         end,
         config = function()
             require("nvim-treesitter-textobjects").setup {
