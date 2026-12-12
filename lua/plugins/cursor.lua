@@ -126,16 +126,22 @@ local function autopair_bs_join()
         return open and open_to_close[open] or nil
     end
 
+    -- 必须传真实 bufnr：autopairs 用 bufnr 当缓存 key，而 Lua 里 0 是真值，
+    -- 传 0 会让 get_buf_rules(0) 返回空表，成对删除全部退化成普通退格。
+    local function np_bs()
+        return require("nvim-autopairs").autopairs_bs(vim.api.nvim_get_current_buf())
+    end
+
     local lhs = "<BS>"
     local handler = function()
         local row, col = unpack(vim.api.nvim_win_get_cursor(0))
         -- 只在行首退格、且上一行以开括号结尾时接管
         if row < 2 or col ~= 0 then
-            return require("nvim-autopairs").autopairs_bs(0)
+            return np_bs()
         end
         local close = closer_after_open(0, row)
         if not close then
-            return require("nvim-autopairs").autopairs_bs(0)
+            return np_bs()
         end
         local cur = lines(0, row - 1, row)[1] or ""
         -- 上一行 foo( / 当前行只有闭括号：直接合并，光标落在括号中间
@@ -149,7 +155,7 @@ local function autopair_bs_join()
                 return esc("<C-G>u<BS><C-G>u<Del>")
             end
         end
-        return require("nvim-autopairs").autopairs_bs(0)
+        return np_bs()
     end
 
     -- autopairs 在 BufEnter 等时机写入自己的 buffer-local <BS>，必须在其之后再覆盖
@@ -157,11 +163,12 @@ local function autopair_bs_join()
         group = vim.api.nvim_create_augroup("CustomAutopairBs", { clear = true }),
         pattern = "*",
         callback = function(ev)
-            vim.keymap.set("i", lhs, handler, {
+            -- 与 autopairs 自身映射 <BS> 的方式保持一致（callback + expr），
+            -- 否则返回的键码会被二次处理成字面量。
+            vim.api.nvim_buf_set_keymap(ev.buf, "i", lhs, "", {
+                callback = handler,
                 expr = true,
                 noremap = true,
-                replace_keycodes = false,
-                buffer = ev.buf,
                 desc = "autopairs merge bracket pair across lines",
             })
         end,
@@ -206,8 +213,8 @@ return {
                 map_c_w = true,  -- map <c-w> to delete a pair if possible
                 fast_wrap = {
                     map = '<M-p>',
-                    chars = { '{', '[', '(', '"', "'" },
-                    pattern = [=[[%'%"%>%]%)%}%,]]=],
+                    chars = { '{', '[', '(', '"', "'", '`' },
+                    pattern = [=[[%'%"%>%]%)%}%,%`]]=],
                     end_key = '$',
                     keys = 'qwertyuiopzxcvbnmasdfghjkl',
                     check_comma = true,
