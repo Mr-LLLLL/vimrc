@@ -106,14 +106,19 @@ local function autopair_pairs()
     )
 end
 
--- 跨行删除后收拢括号：
+-- 跨行删除后收拢括号/引号对：
 --   行1: foo(
 --   行2: )
 -- 按一次 <BS> 期望直接得到 "foo()"，而 autopairs 自带的 <BS> 一次只 join 一行。
 -- 这里包装 autopairs 的 <BS>，原生逻辑处理完后再检查是否出现「上一行以未闭合
--- 开括号结尾 + 当前行只剩闭合括号」，命中则把两行真实合并。
+-- 开括号/引号结尾 + 当前行只剩对应闭合括号/引号」，命中则把两行真实合并。
 local function autopair_bs_join()
-    local open_to_close = { ["("] = ")", ["["] = "]", ["{"] = "}" }
+    local open_to_close = {
+        ["("] = ")", ["["] = "]", ["{"] = "}",
+        ['"'] = '"', ["'"] = "'", ["`"] = "`",
+    }
+    -- 开闭同字符的引号
+    local same_char = { ['"'] = true, ["'"] = true, ["`"] = true }
     local esc = require("nvim-autopairs.utils").esc
 
     local function lines(bufnr, first, last)
@@ -123,7 +128,23 @@ local function autopair_bs_join()
     local function closer_after_open(bufnr, row)
         local prev = lines(bufnr, row - 2, row - 1)[1] or ""
         local open = prev:match("(%S)%s*$")
-        return open and open_to_close[open] or nil
+        if not open then
+            return nil
+        end
+        local close = open_to_close[open]
+        if not close then
+            return nil
+        end
+        if same_char[open] then
+            -- 只有上一行末尾的引号确实未闭合（去掉转义后出现奇数次）才算开引号，
+            -- 避免把已经闭合的字符串尾部误配成一对
+            local plain = prev:gsub("\\.", "")
+            local _, n = plain:gsub("%" .. open, "")
+            if n % 2 == 0 then
+                return nil
+            end
+        end
+        return close
     end
 
     -- 必须传真实 bufnr：autopairs 用 bufnr 当缓存 key，而 Lua 里 0 是真值，
@@ -169,7 +190,7 @@ local function autopair_bs_join()
                 callback = handler,
                 expr = true,
                 noremap = true,
-                desc = "autopairs merge bracket pair across lines",
+                desc = "autopairs merge bracket/quote pair across lines",
             })
         end,
     })
