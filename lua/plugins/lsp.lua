@@ -353,6 +353,29 @@ return {
         ft = { "go", 'gomod' },
         dependencies = { 'ray-x/guihua.lua' },
         build = ':lua require("go.install").update_all_sync()', -- if you need to install/update all binaries
+        config = function(_, opts)
+            require('go').setup(opts)
+            -- go.nvim 的 go.filetype augroup 在 FileType go 时又执行 `au QuickFixCmdPost ...`，
+            -- 每打开一个 Go buffer 就多叠加 2 条 QuickFixCmdPost autocmd（泄漏）。
+            -- 清掉后在独立 augroup 里只注册一次。
+            pcall(vim.api.nvim_del_augroup_by_name, 'go.filetype')
+            local group = vim.api.nvim_create_augroup('go.filetype.once', { clear = true })
+            vim.api.nvim_create_autocmd('FileType', {
+                group = group,
+                pattern = 'go',
+                command = 'setlocal omnifunc=v:lua.vim.lsp.omnifunc',
+            })
+            vim.api.nvim_create_autocmd('QuickFixCmdPost', {
+                group = group,
+                pattern = '[^l]*',
+                command = 'nested cwindow',
+            })
+            vim.api.nvim_create_autocmd('QuickFixCmdPost', {
+                group = group,
+                pattern = 'l*',
+                command = 'nested lwindow',
+            })
+        end,
         opts = {
             disable_defaults = false, -- true|false when true set false to all boolean settings and replace all table
             -- settings with {}

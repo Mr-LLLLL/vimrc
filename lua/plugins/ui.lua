@@ -107,6 +107,54 @@ return {
                 },
             })
 
+            -- nvim-tree 的 watcher 在 Event:destroy 里只 fs_event:stop() 不 close()，
+            -- 切换根目录(update_focused_file/change_root)销毁旧 explorer 时每个目录泄漏
+            -- 一个已停止的 libuv 句柄，用久了会积几千个。这里在 setup 后给 Event 类补上 close，
+            -- 保留目录监听（外部改动自动刷新），同时不再泄漏句柄。
+            local function fix_nvim_tree_watcher_close()
+                local ok, watcher = pcall(require, 'nvim-tree.watcher')
+                if not ok or not watcher.Watcher then
+                    return
+                end
+                -- Event 是 module 内 local 类：从 Watcher.create 的 upvalue 取到它
+                local Event
+                for i = 1, 16 do
+                    local name, value = debug.getupvalue(watcher.Watcher.create, i)
+                    if not name then
+                        break
+                    end
+                    if name == 'Event' and type(value) == 'table' and value.destroy and value.start then
+                        Event = value
+                        break
+                    end
+                end
+                if not Event or Event._close_patched then
+                    return
+                end
+                local orig_destroy = Event.destroy
+                Event.destroy = function(self, message)
+                    local handle = self.fs_event
+                    orig_destroy(self, message)
+                    if handle and not handle:is_closing() then
+                        handle:close()
+                    end
+                end
+                local orig_start = Event.start
+                Event.start = function(self)
+                    local started = orig_start(self)
+                    if not started then
+                        local handle = self.fs_event
+                        if handle and not handle:is_closing() then
+                            handle:close()
+                        end
+                        self.fs_event = nil
+                    end
+                    return started
+                end
+                Event._close_patched = true
+            end
+            fix_nvim_tree_watcher_close()
+
             api.nvim_set_hl(0, "NvimTreeCursorLine", { bg = require("common").colors.NvimTreeCursorLineBg })
             api.nvim_set_hl(0, "NvimTreeNormal", { link = 'Normal' })
             api.nvim_set_hl(0, "NvimTreeWinSeparator", { link = 'CustomBorder' })
