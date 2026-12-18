@@ -310,8 +310,125 @@ return {
                 },
             })
 
+            -- 不打开 Telescope 窗口，直接跳到最近一次 Telescope 结果列表的下一条/上一条。
+            local tele_state = require("telescope.state")
+            local last_telescope_picker, last_telescope_index
+
+            local function open_telescope_result(entry)
+                local filename = entry.path or entry.filename
+                local bufnr = entry.bufnr
+                local row = entry.row or entry.lnum
+                local col = entry.col
+                if bufnr and not vim.api.nvim_buf_is_valid(bufnr) then
+                    bufnr = nil
+                end
+                if not bufnr and not filename and type(entry.value) == "string" then
+                    -- 兼容 value 形如 "path:lnum:col" 的条目
+                    local parts = vim.split(entry.value, ":")
+                    if parts[1] and vim.fn.filereadable(parts[1]) == 1 then
+                        filename = parts[1]
+                        row = tonumber(parts[2]) or row
+                        col = tonumber(parts[3]) or col
+                    end
+                end
+                if not bufnr and not filename then
+                    vim.notify("当前 Telescope 结果不支持直接跳转", vim.log.levels.INFO)
+                    return
+                end
+
+                if bufnr then
+                    if not vim.bo[bufnr].buflisted then
+                        vim.bo[bufnr].buflisted = true
+                    end
+                    vim.cmd(string.format("buffer %d", bufnr))
+                else
+                    local path = require("plenary.path"):new(filename):normalize(vim.uv.cwd())
+                    if vim.api.nvim_buf_get_name(0) ~= path then
+                        pcall(vim.cmd, "edit " .. vim.fn.fnameescape(path))
+                    end
+                end
+
+                if row then
+                    local pos = vim.api.nvim_win_get_cursor(0)
+                    if col == nil then
+                        col = (row == pos[1]) and (pos[2] + 1) or 1
+                    end
+                    pcall(vim.api.nvim_win_set_cursor, 0, { row, col })
+                end
+            end
+
+            local function jump_telescope_result(step)
+                local cached = tele_state.get_global_key("cached_pickers")
+                local picker = cached and cached[1]
+                if not picker or not picker.manager then
+                    vim.notify("没有可用的 Telescope 结果，先打开一次 Telescope", vim.log.levels.INFO)
+                    return
+                end
+                local entries = {}
+                for entry in picker.manager:iter() do
+                    entries[#entries + 1] = entry
+                end
+                if #entries == 0 then
+                    vim.notify("当前 Telescope 结果为空", vim.log.levels.INFO)
+                    return
+                end
+
+                if last_telescope_picker ~= picker then
+                    last_telescope_picker = picker
+                    last_telescope_index = nil
+                    local selected = picker._selection_entry
+                    if selected then
+                        for i, entry in ipairs(entries) do
+                            if entry == selected then
+                                last_telescope_index = i
+                                break
+                            end
+                        end
+                    end
+                end
+
+                local index = (last_telescope_index or (step > 0 and 0 or #entries + 1)) + step
+                index = math.max(1, math.min(#entries, index))
+                local entry = entries[index]
+                local nav = require("telescope-nav")
+                nav.set(index, #entries)
+                if index ~= last_telescope_index then
+                    last_telescope_index = index
+                    picker._selection_entry = entry
+                    -- 同步 Telescope resume 时的选中项
+                    picker._selection_row = picker:get_row(index)
+                    if type(picker.cache_picker) == "table" then
+                        picker.cache_picker.selection_row = picker._selection_row
+                    end
+                    open_telescope_result(entry)
+                end
+                local ok_lualine, lualine = pcall(require, "lualine")
+                if ok_lualine then
+                    pcall(lualine.refresh, { place = { "statusline" } })
+                end
+            end
+
+            -- 新开 Telescope 时隐藏上一次的位置提示
+            vim.api.nvim_create_autocmd("User", {
+                pattern = "TelescopeFindPre",
+                callback = function()
+                    local nav = require("telescope-nav")
+                    if nav.total > 0 then
+                        nav.clear()
+                        local ok_lualine, lualine = pcall(require, "lualine")
+                        if ok_lualine then
+                            pcall(lualine.refresh, { place = { "statusline" } })
+                        end
+                    end
+                end,
+            })
+
             km.set('n', "<space>ss", builtin.builtin, { noremap = true, silent = true, desc = "Telescope" })
             km.set('n', "<space>sp", builtin.resume, { noremap = true, silent = true, desc = "Telescope Resume" })
+            km.set('n', "<leader>sn", function() jump_telescope_result(1) end,
+                { noremap = true, silent = true, desc = "Telescope Next Result" })
+            km.set('n', "<leader>sp", function() jump_telescope_result(-1) end,
+                { noremap = true, silent = true, desc = "Telescope Prev Result" })
             km.set('n', "<space>se", builtin.live_grep, { noremap = true, silent = true, desc = "Telescope LiveGrep" })
             km.set('n', "<space>sf",
                 function()

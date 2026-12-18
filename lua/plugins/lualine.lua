@@ -69,6 +69,17 @@ return {
                         },
                     },
                     lualine_x = {
+                        {
+                            function()
+                                return require("telescope-nav").format()
+                            end,
+                            cond = function()
+                                local nav = require("telescope-nav")
+                                return nav.total > 0 and nav.index > 0
+                            end,
+                            padding = { left = 1, right = 1 },
+                            color = { fg = "#ff9e64" },
+                        },
                         'encoding',
                     },
                     lualine_y = {
